@@ -69,7 +69,36 @@ class parser {
      * such as "(OH)2" or "(SO4)3" (capital letter first, no spaces, no
      * slash - so a conversion factor can never match it).
      */
-    private const BARE = '(?:' . self::NOT_BARE . '|X(?=[a-z])|\((?:[A-Z][a-z]?\d*)+\)\d*)';
+    private const BARE = '(?:' . self::SCI_TIMES . '|' . self::NOT_BARE . '|X(?=[a-z])|\((?:[A-Z][a-z]?\d*)+\)\d*)';
+
+    /**
+     * @var string The "× 10^" joiner of a scientific-notation number such as
+     * "6.022 × 10^23": a multiply sign straight after a mantissa digit (or
+     * its trailing decimal point) and followed by "10^". It is part of the
+     * number, never a separator between terms.
+     */
+    private const SCI_TIMES = '(?<=[\d.])\s*(?:×|·|[xX*])\s*10\s*\^';
+
+    /**
+     * @var string A number: a bare power of ten ("10^9"), or a mantissa
+     * with an optional trailing decimal point ("500."), E exponent
+     * ("6.022E23") or "× 10^n" part ("6.022 × 10^23"). Exponents accept an
+     * ASCII "-" or a U+2212 minus.
+     */
+    private const NUMBER = '(?:10\s*\^\s*[+\-−]?\d+'
+        . '|\d+(?:[.,]\d+|\.(?=\s|$))?(?:[eE][+\-−]?\d+)?(?:\s*(?:×|·|[xX*])\s*10\s*\^\s*[+\-−]?\d+)?)';
+
+    /** @var string A unit word inside a compound unit such as "mi/h" or "g/mol". */
+    private const UNIT = '[A-Za-zµ°][A-Za-z0-9µ°^]*';
+
+    /**
+     * @var string Lookbehind making a quantity drawn in by expansion start a
+     * word, so the "1" of "V1" or the "3" of "m)^3" is never taken as one.
+     */
+    private const WORD_START = '(?<![A-Za-z0-9_.^])';
+
+    /** @var string[] Length units whose power may be written without a caret ("m3", "cm3"). */
+    private const LENGTH_UNITS = ['m', 'cm', 'mm', 'dm', 'km', 'nm', 'pm', 'um', 'µm'];
 
     /**
      * @var string[] Units recognised when splitting a run with no space
@@ -83,7 +112,7 @@ class parser {
         'mL', 'dL', 'uL', 'µL', 'L',
         'mg', 'ug', 'µg', 'ng', 'kg', 'g',
         'kPa', 'Pa', 'atm', 'torr', 'bar', 'mmHg',
-        'mol/L', 'M', 'km', 'cm', 'mm', 'nm', 'pm', 'm',
+        'mol/L', 'M', 'km', 'dm', 'cm', 'mm', 'nm', 'pm', 'm',
         'min', 'ms', 'hr', 'h', 's',
         'K', 'eq', 'meq',
     ];
@@ -160,7 +189,8 @@ class parser {
      *
      * @param string $expr the expression source (without any [da] wrapper).
      * @param bool $nocancel suppress cancellation marking for this expression.
-     * @return array{nocancel:bool, source:string, given:array, factors:array<int, array{num:array, den:array}>, result:?array}|null
+     * @return array{nocancel:bool, source:string, given:array, givenden:?array, givenpower:string,
+     *         factors:array<int, array{num:array, den:array, power:string}>, result:?array}|null
      */
     public static function parse(string $expr, bool $nocancel = false): ?array {
         $expr = trim(preg_replace('/\s+/u', ' ', $expr));
@@ -186,21 +216,43 @@ class parser {
         }
 
         $given = null;
+        $givenden = null;
+        $givenpower = '';
         $factors = [];
         foreach ($flat as $item) {
+            if ($item['type'] === 'invalid') {
+                return null;
+            }
             if ($item['type'] === 'bare') {
                 if ($given !== null) {
                     return null;
                 }
                 $given = self::parse_quantity($item['str']);
+                if (isset($item['den'])) {
+                    $givenden = self::parse_quantity($item['den']);
+                }
             } else {
                 $num = self::parse_quantity($item['num']);
                 $den = self::parse_quantity($item['den']);
                 if ($num === null || $den === null) {
                     return null;
                 }
-                $factors[] = ['num' => $num, 'den' => $den];
+                // A conversion factor carries a unit on at least one side;
+                // "(1.3 × 10^-3 / 0.100)" is plain arithmetic.
+                if (!self::has_unit($num) && !self::has_unit($den)) {
+                    return null;
+                }
+                $factors[] = ['num' => $num, 'den' => $den, 'power' => $item['power']];
             }
+        }
+        // No bare given: a first factor whose numerator starts with a number,
+        // "(65 mi / 1 h) x ...", is the given written as a fraction. Prose
+        // ratios such as "(P1 / P2) x (T2 / T1)" have no number and stay out.
+        if ($given === null && $factors && $factors[0]['num']['value'] !== '') {
+            $first = array_shift($factors);
+            $given = $first['num'];
+            $givenden = $first['den'];
+            $givenpower = $first['power'];
         }
         if ($given === null || !$factors) {
             return null;
@@ -215,6 +267,8 @@ class parser {
             'nocancel' => $nocancel,
             'source'   => $source,
             'given'    => $given,
+            'givenden' => $givenden,
+            'givenpower' => $givenpower,
             'factors'  => $factors,
             'result'   => $result,
         ];
@@ -229,15 +283,34 @@ class parser {
      * flattening pure grouping parentheses like "(a x (b/c))".
      *
      * @param string $term
-     * @param array<int, array{type:string, str?:string, num?:string, den?:string}> $out
+     * @param array $out items of type bare (str, den?), factor (num, den, power) or invalid.
      * @return void
      */
     private static function flatten_term(string $term, array &$out): void {
         $s = trim($term);
+        $wrapped = false;
         while (self::is_wrapped($s)) {
             $s = trim(substr($s, 1, -1));
+            $wrapped = true;
         }
         if ($s === '') {
+            return;
+        }
+
+        // A factor raised to a power, "(100 cm / 1 m)^3".
+        if (preg_match('/^(\(.*\))\s*\^\s*([+\-−]?\d+)$/su', $s, $pm) && self::is_wrapped($pm[1])) {
+            $inner = trim(substr($pm[1], 1, -1));
+            $slash = self::find_top_level($inner, '/');
+            if ($slash === null || count(self::split_terms($inner)) !== 1) {
+                $out[] = ['type' => 'invalid'];
+                return;
+            }
+            $out[] = [
+                'type'  => 'factor',
+                'num'   => trim(substr($inner, 0, $slash)),
+                'den'   => trim(substr($inner, $slash + 1)),
+                'power' => str_replace('−', '-', ltrim($pm[2], '+')),
+            ];
             return;
         }
 
@@ -249,12 +322,21 @@ class parser {
             return;
         }
 
+        // A given quantity with a compound unit, "65 mi/h": numerator
+        // "65 mi" over an implied "1 h", as in written factor-label work.
+        // In brackets, "(-6.01 kJ/mol)", it stays a conversion factor.
+        if (!$wrapped && preg_match('/^([+\-−]?' . self::NUMBER . ')\s*(' . self::UNIT . ')\/(' . self::UNIT . ')$/u', $s, $cm)) {
+            $out[] = ['type' => 'bare', 'str' => $cm[1] . ' ' . $cm[2], 'den' => '1 ' . $cm[3]];
+            return;
+        }
+
         $slash = self::find_top_level($s, '/');
         if ($slash !== null) {
             $out[] = [
-                'type' => 'factor',
-                'num'  => trim(substr($s, 0, $slash)),
-                'den'  => trim(substr($s, $slash + 1)),
+                'type'  => 'factor',
+                'num'   => trim(substr($s, 0, $slash)),
+                'den'   => trim(substr($s, $slash + 1)),
+                'power' => '',
             ];
             return;
         }
@@ -276,7 +358,7 @@ class parser {
 
         $value = '';
         $rest = $slot;
-        $numrx = '/^([+-]?\d+(?:[.,]\d+)?(?:[eE][+-]?\d+)?(?:\s*[×xX*]\s*10\s*\^\s*[+-]?\d+)?)\s*(.*)$/su';
+        $numrx = '/^([+\-−]?' . self::NUMBER . ')\s*(.*)$/su';
         if (preg_match($numrx, $slot, $m)) {
             $value = trim($m[1]);
             $rest = trim($m[2]);
@@ -288,8 +370,19 @@ class parser {
             if (preg_match('/^(\S+)\s+(.*)$/su', $rest, $rm)) {
                 $unit = $rm[1];
                 $label = trim($rm[2]);
+            } else if (strpos($rest, '/') !== false) {
+                // A compound unit such as "m/s" or "g/mol" stays whole.
+                $unit = $rest;
             } else if (($split = self::split_known_unit($rest)) !== null) {
                 [$unit, $label] = $split;
+                // A power glued to the unit, "cm^3" or "cm3", belongs to it.
+                if (
+                    preg_match('/^\^[+\-−]?\d+$/u', $label)
+                        || (preg_match('/^\d+$/', $label) && in_array($unit, self::LENGTH_UNITS, true))
+                ) {
+                    $unit .= $label;
+                    $label = '';
+                }
             } else {
                 $unit = $rest;
             }
@@ -304,7 +397,8 @@ class parser {
     /**
      * Split a spaceless run like "gH2" into [unit, label] using the
      * known-unit list, longest prefix first. Returns null if no known
-     * unit is a prefix.
+     * unit is a prefix followed by something other than a lower-case
+     * letter.
      *
      * @param string $run
      * @return array{0:string, 1:string}|null
@@ -313,7 +407,9 @@ class parser {
         $units = self::KNOWN_UNITS;
         usort($units, static fn($a, $b) => strlen($b) <=> strlen($a));
         foreach ($units as $unit) {
-            if (str_starts_with($run, $unit)) {
+            // The rest must look like a label or a power ("gH2", "cm^3",
+            // "cm3"), not more of a word: "mi" is miles, not "m" + "i".
+            if (str_starts_with($run, $unit) && !preg_match('/^[a-z]/', substr($run, strlen($unit)))) {
                 return [$unit, trim(substr($run, strlen($unit)))];
             }
         }
@@ -323,37 +419,37 @@ class parser {
     /**
      * Mark, in place, each numerator quantity and denominator quantity
      * that cancel against one another. Numerator side = the given
-     * quantity plus every factor numerator; denominator side = every
-     * factor denominator. A "= result" never participates. Pairing is
-     * greedy, left to right, one-to-one.
+     * quantity plus every factor numerator; denominator side = the given's
+     * own denominator (for "65 mi/h") plus every factor denominator. A
+     * "= result" never participates. Pairing is greedy, left to right,
+     * one-to-one. A power on a factor raises both of its units, so
+     * "(100 cm / 1 m)^3" has cm^3 on top and m^3 below.
      *
      * @param array $tree passed by reference; 'cancel' flags are set.
      * @return void
      */
     private static function mark_cancellations(array &$tree): void {
-        $dencount = count($tree['factors']);
-        $denused = array_fill(0, $dencount, false);
-
-        // Numerator slots as [kind, index]; 'given' has no index.
-        $slots = [['given', -1]];
-        foreach (array_keys($tree['factors']) as $k) {
-            $slots[] = ['num', $k];
+        $nums = [['given', -1, $tree['givenpower']]];
+        $dens = [];
+        if ($tree['givenden'] !== null) {
+            $dens[] = ['givenden', -1, $tree['givenpower']];
         }
+        foreach ($tree['factors'] as $k => $factor) {
+            $nums[] = ['num', $k, $factor['power']];
+            $dens[] = ['den', $k, $factor['power']];
+        }
+        $denused = array_fill(0, count($dens), false);
 
-        foreach ($slots as [$kind, $k]) {
-            $num = $kind === 'given' ? $tree['given'] : $tree['factors'][$k]['num'];
-            for ($i = 0; $i < $dencount; $i++) {
-                if ($denused[$i]) {
+        foreach ($nums as [$nkind, $nk, $npower]) {
+            $num = self::slot($tree, $nkind, $nk);
+            foreach ($dens as $j => [$dkind, $dk, $dpower]) {
+                if ($denused[$j]) {
                     continue;
                 }
-                if (self::cancels($num, $tree['factors'][$i]['den'])) {
-                    if ($kind === 'given') {
-                        $tree['given']['cancel'] = true;
-                    } else {
-                        $tree['factors'][$k]['num']['cancel'] = true;
-                    }
-                    $tree['factors'][$i]['den']['cancel'] = true;
-                    $denused[$i] = true;
+                if (self::cancels($num, $npower, self::slot($tree, $dkind, $dk), $dpower)) {
+                    self::mark_slot($tree, $nkind, $nk);
+                    self::mark_slot($tree, $dkind, $dk);
+                    $denused[$j] = true;
                     break;
                 }
             }
@@ -361,21 +457,100 @@ class parser {
     }
 
     /**
-     * Whether a numerator quantity and a denominator quantity cancel:
-     * identical (case-sensitive) non-empty unit, and labels that either
-     * match or where at least one side carries none.
+     * One quantity of the tree: 'given' / 'givenden', or a factor's
+     * 'num' / 'den' at index $k.
      *
-     * @param array $a
-     * @param array $b
+     * @param array $tree
+     * @param string $kind
+     * @param int $k
+     * @return array
+     */
+    private static function slot(array $tree, string $kind, int $k): array {
+        return $k < 0 ? $tree[$kind] : $tree['factors'][$k][$kind];
+    }
+
+    /**
+     * Set the cancel flag on one quantity of the tree.
+     *
+     * @param array $tree passed by reference.
+     * @param string $kind
+     * @param int $k
+     * @return void
+     */
+    private static function mark_slot(array &$tree, string $kind, int $k): void {
+        if ($k < 0) {
+            $tree[$kind]['cancel'] = true;
+        } else {
+            $tree['factors'][$k][$kind]['cancel'] = true;
+        }
+    }
+
+    /**
+     * Whether a numerator quantity and a denominator quantity cancel:
+     * the same (case-sensitive) non-empty unit raised to the same power,
+     * and labels that either match or where at least one side carries
+     * none. "m^3" and "m3" are the same unit; "m" under a factor power
+     * of 3 is m^3 too.
+     *
+     * @param array $a numerator quantity.
+     * @param string $apower power on the factor holding $a ('' for none).
+     * @param array $b denominator quantity.
+     * @param string $bpower power on the factor holding $b.
      * @return bool
      */
-    private static function cancels(array $a, array $b): bool {
-        if ($a['unit'] === '' || $b['unit'] === '' || $a['unit'] !== $b['unit']) {
+    private static function cancels(array $a, string $apower, array $b, string $bpower): bool {
+        if ($a['unit'] === '' || $b['unit'] === '') {
+            return false;
+        }
+        [$abase, $aexp] = self::split_unit_power($a['unit']);
+        [$bbase, $bexp] = self::split_unit_power($b['unit']);
+        $apow = self::power_value($aexp) * self::power_value($apower);
+        $bpow = self::power_value($bexp) * self::power_value($bpower);
+        if ($abase !== $bbase || $apow !== $bpow) {
             return false;
         }
         $la = strtolower(trim($a['label']));
         $lb = strtolower(trim($b['label']));
         return $la === '' || $lb === '' || $la === $lb;
+    }
+
+    /**
+     * Split a unit into its base and power: "cm^3" and "cm3" give
+     * ["cm", "3"], "mol^−1" gives ["mol", "−1"], "g" gives ["g", ""].
+     * A power written without a caret is read only on length units, so a
+     * unit like "O2" is never mistaken for one.
+     *
+     * @param string $unit
+     * @return array{0:string, 1:string} [base, power as written or ''].
+     */
+    public static function split_unit_power(string $unit): array {
+        if (preg_match('/^(.*[^\s^])\^([+\-−]?\d+)$/u', $unit, $m)) {
+            return [$m[1], $m[2]];
+        }
+        if (preg_match('/^([A-Za-zµ]+)(\d+)$/u', $unit, $m) && in_array($m[1], self::LENGTH_UNITS, true)) {
+            return [$m[1], $m[2]];
+        }
+        return [$unit, ''];
+    }
+
+    /**
+     * Integer value of a power string ('' means 1).
+     *
+     * @param string $power
+     * @return int
+     */
+    private static function power_value(string $power): int {
+        return $power === '' ? 1 : (int) str_replace('−', '-', $power);
+    }
+
+    /**
+     * Whether a quantity carries a unit or a substance label.
+     *
+     * @param array $q
+     * @return bool
+     */
+    private static function has_unit(array $q): bool {
+        return $q['unit'] !== '' || $q['label'] !== '';
     }
 
     // Low-level string helpers below: byte scans, ASCII delimiters only,
@@ -453,19 +628,42 @@ class parser {
      * @return int
      */
     private static function separator_length_at(string $s, int $i): int {
+        $len = 0;
         foreach (self::SEP_CHARS as $sep) {
             if (substr($s, $i, strlen($sep)) === $sep) {
-                return strlen($sep);
+                $len = strlen($sep);
+                break;
             }
         }
         if (
-            ($s[$i] === 'x' || $s[$i] === 'X')
+            $len === 0 && ($s[$i] === 'x' || $s[$i] === 'X')
                 && $i > 0 && (ctype_space($s[$i - 1]) || $s[$i - 1] === ')')
                 && isset($s[$i + 1]) && (ctype_space($s[$i + 1]) || $s[$i + 1] === '(')
         ) {
-            return 1;
+            $len = 1;
         }
-        return 0;
+        if ($len > 0 && self::is_sci_times($s, $i, $len)) {
+            return 0;
+        }
+        return $len;
+    }
+
+    /**
+     * Whether the multiply sign of byte length $len at $i joins the two
+     * halves of a scientific-notation number, "6.022 × 10^23": a digit
+     * (or decimal point) before it and "10^" after it.
+     *
+     * @param string $s
+     * @param int $i
+     * @param int $len
+     * @return bool
+     */
+    private static function is_sci_times(string $s, int $i, int $len): bool {
+        $before = rtrim(substr($s, 0, $i));
+        if ($before === '' || !preg_match('/[\d.]$/', $before)) {
+            return false;
+        }
+        return (bool) preg_match('/^\s*10\s*\^/', substr($s, $i + $len));
     }
 
     /**
@@ -533,6 +731,9 @@ class parser {
     private static function expand_around(string $text, int $open, int $close): array {
         $start = $open;
         $end = $close + 1;
+        if (preg_match('/^\^\s*[+\-−]?\d+/u', substr($text, $end), $pw)) {
+            $end += strlen($pw[0]);
+        }
 
         for ($guard = 0; $guard < 50; $guard++) {
             $next = self::match_term_left($text, $start);
@@ -548,8 +749,17 @@ class parser {
             }
             $end = $next;
         }
-        if (preg_match('/^(\s*=\s*)([+-]?\d' . self::NOT_BARE . '*)/u', substr($text, $end), $m)) {
-            $end += strlen($m[1]) + strlen(rtrim($m[2]));
+        $tail = substr($text, $end);
+        $compound = '/^(\s*=\s*)([+\-−]?' . self::NUMBER . '\s*' . self::UNIT . '\/' . self::UNIT . ')(?![A-Za-z0-9µ°^\/])/u';
+        if (preg_match($compound, $tail, $m)) {
+            // A result with a compound unit, "= 29.05 m/s", ends at the unit,
+            // so prose after it ("g/mL. A common slip") is never taken in.
+            $end += strlen($m[1]) + strlen($m[2]);
+        } else if (preg_match('/^(\s*=\s*)([+\-−]?\d(?:' . self::SCI_TIMES . '|' . self::NOT_BARE . ')*)/u', $tail, $m)) {
+            // Sentence punctuation after a word stays outside: "0.500 mol."
+            // ends at "mol" (but "= 500." keeps its significant point).
+            $run = rtrim(preg_replace('/(?<=[^\d\s])[.,;:]+$/u', '', rtrim($m[2])));
+            $end += strlen($m[1]) + strlen($run);
         }
         return [$start, $end];
     }
@@ -571,13 +781,23 @@ class parser {
         if ($before === '') {
             return null;
         }
+        // A factor raised to a power, "(100 cm / 1 m)^3".
+        if (preg_match('/\)\s*\^\s*[+\-−]?\d+$/u', $before, $pm)) {
+            return self::match_open_paren(substr($before, 0, strlen($before) - strlen($pm[0]) + 1));
+        }
         if ($before[strlen($before) - 1] === ')' && !preg_match('/\d' . self::BARE . '*\((?:[A-Z][a-z]?\d*)+\)$/u', $before)) {
             return self::match_open_paren($before);
         }
+        // A given with a compound unit, "65 mi/h", right before the sign.
+        $compound = '/' . self::WORD_START . '([+\-−]?' . self::NUMBER . '\s*' . self::UNIT . '\/' . self::UNIT . ')$/u';
+        if (preg_match($compound, $before, $cm)) {
+            return strlen($before) - strlen($cm[1]);
+        }
         // A bare term drawn in by expansion must be a real quantity: it
-        // starts with a (optionally signed) number, so sentence text like
-        // "At STP: " in front of it is left alone.
-        if (preg_match('/([+-]?\d' . self::BARE . '*)$/u', $before, $bm)) {
+        // starts with a (optionally signed) number that starts a word, so
+        // sentence text like "At STP: " in front of it, or the "1" of
+        // "V1", is left alone.
+        if (preg_match('/' . self::WORD_START . '([+\-−]?\d' . self::BARE . '*)$/u', $before, $bm)) {
             if (rtrim($bm[1]) === '') {
                 return null;
             }
@@ -617,10 +837,17 @@ class parser {
         }
         if ($rest[0] === '(') {
             $rel = self::match_close_paren($rest);
-            return $rel === null ? null : $end + $offset + $lead + $rel + 1;
+            if ($rel === null) {
+                return null;
+            }
+            $past = $end + $offset + $lead + $rel + 1;
+            if (preg_match('/^\^\s*[+\-−]?\d+/u', substr($text, $past), $pw)) {
+                $past += strlen($pw[0]);
+            }
+            return $past;
         }
         // As on the left: only a number-led bare quantity extends the span.
-        if (preg_match('/^([+-]?\d' . self::BARE . '*)/u', $rest, $bm)) {
+        if (preg_match('/^([+\-−]?\d' . self::BARE . '*)/u', $rest, $bm)) {
             $run = rtrim($bm[1]);
             if ($run === '') {
                 return null;
@@ -679,7 +906,7 @@ class parser {
      *
      * @param int $s
      * @param int $e
-     * @param array<int, array{offset:int, length:int}> $results
+     * @param array $results accepted results, each with offset and length.
      * @return bool
      */
     private static function intersects(int $s, int $e, array $results): bool {

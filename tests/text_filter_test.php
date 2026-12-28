@@ -93,4 +93,15 @@ final class text_filter_test extends \advanced_testcase {
 
         $this->assertSame($in, $this->get_filter()->filter($in));
     }
+
+    public function test_compound_unit_chain_in_a_paragraph(): void {
+        $this->resetAfterTest();
+        $out = $this->get_filter()->filter(
+            '<p>The whole chain: 65 mi/h × (1.609 km / 1 mi) × (1000 m / 1 km) × (1 h / 3600 s) = 29.05 m/s</p>'
+        );
+
+        $this->assertStringContainsString('<p>The whole chain: <span class="filter-dimanalysis" role="img"', $out);
+        $this->assertStringContainsString('filter-dimanalysis-factor filter-dimanalysis-given', $out);
+        $this->assertStringContainsString('29.05 m/s</span></span></span></p>', $out);
+    }
 }

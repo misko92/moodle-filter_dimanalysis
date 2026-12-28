@@ -74,3 +74,24 @@
     transform: rotate(-10deg);
     pointer-events: none;
 }
+
+/*
+ * A factor raised to a power, "(100 cm / 1 m)^3": tall brackets round the
+ * fraction, the exponent outside them at the top right.
+ */
+.filter-dimanalysis-powered {
+    display: inline-flex;
+    align-items: center;
+}
+
+.filter-dimanalysis-paren {
+    font-size: 2.2em;
+    font-weight: 300;
+    line-height: 1;
+}
+
+.filter-dimanalysis-power {
+    align-self: flex-start;
+    font-size: 0.75em;
+    top: 0;
+}

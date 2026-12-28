@@ -20,7 +20,18 @@ GIVEN  x  ( NUM / DEN )  x  ( NUM / DEN )  …  [ = RESULT ]
 - **Grouping parentheses** are flattened: `(a x (b/c)) x (d/e)` ==
   `a x (b/c) x (d/e)`.
 - **Each slot** is `value? unit? label?`, e.g. `2.4 g H2`, `6.02E23 molecules`,
-  `1 mol`, `1.008 g`. `6.02E23` and `6.02x10^23` render as `6.02 × 10²³`.
+  `1 mol`, `1.008 g`. `6.02E23`, `6.02x10^23` and `6.02 × 10^23` render as
+  `6.02 × 10²³`; the `×` inside such a number is never a separator. A bare
+  `10^9` is a number too, and exponents take `-` or `−` (U+2212). Unit
+  powers (`cm^3`, `cm3`, `mol^-1`) render as superscripts.
+- **Compound-unit given**: `65 mi/h x (…)` is laid out as the fraction
+  65 mi over 1 h, so a later `(1 h / 3600 s)` cancels the h. A given may
+  also be written as a first fraction, `(65 mi / 1 h) x (…)`, when its
+  numerator starts with a number (`(P1 / P2) x (T2 / T1)` is left alone).
+- **Power on a factor**: `(100 cm / 1 m)^3` renders in brackets with the
+  exponent outside; it cancels `m^3` / `m3` and its cm³ cancels `cm^3`.
+- **Every factor needs a unit** on at least one side, so plain arithmetic
+  such as `100% x (1.3 × 10^-3 / 0.100)` or `0.80 M x (1/2)^3` stays text.
 - **Result** after `=` is optional and never participates in cancellation.
 
 Examples that render:
@@ -29,6 +40,9 @@ Examples that render:
 5 L x (1 mol / 22.4 L) x (46 g / 1 mol)
 (2.4 g H2 x (1 mol / 1.008 g)) x (6.02E23 molecules / 1 mol)
 2 mol x (58.44 g / 1 mol) = 116.9 g
+65 mi/h × (1.609 km / 1 mi) × (1000 m / 1 km) × (1 h / 3600 s) = 29.05 m/s
+1.20 × 10^24 atoms × (1 mol / 6.022 × 10^23 atoms) = 1.99 mol He
+2.5 m^3 × (100 cm / 1 m)^3 × (1 mL / 1 cm^3) × (1 L / 1000 mL) = 2.5E3 L
 ```
 
 ### Explicit block
@@ -63,7 +77,20 @@ one denominator per numerator.
 - Parentheses nest **one level** deep.
 - A bare (unparenthesised) quantity may not contain the ASCII letter `x`.
 - The whole expression must sit in a **single text node** — do not split
-  factors across editor line breaks; keep it on one line/paragraph.
+  factors across editor line breaks; keep it on one line/paragraph. This
+  includes HTML superscripts: write `10^23`, `m^3` and `(…)^3`, not
+  `10<sup>23</sup>` — a `<sup>` tag splits the chain and it stays text.
+- A **compound-unit given** (`65 mi/h`) is recognised only as the first
+  term before the factors, written with no spaces round the `/`, and with
+  one unit word on each side (`J/(g·°C)` is not one). Inside brackets,
+  `(−6.01 kJ/mol)` is an ordinary conversion factor. A compound unit is
+  not drawn in from the right of a chain (it could run into prose).
+- A `= result` with a compound unit (`= 29.05 m/s`) ends at that unit, and
+  sentence punctuation after a word (`= 0.500 mol.`) stays outside.
+- A power may follow a bracketed **conversion factor** only (`(a / b)^n`),
+  written with a caret; `(2 g)^2`, `(a / b)²` and `<sup>` powers are not
+  read. A caret-less power (`m3`) is read only on length units (m, cm, mm,
+  dm, km, nm, pm, µm), so a unit like `O2` is never taken as a power.
 - A single-factor expression written fully wrapped, `(a x (b/c))`, needs
   `[da]` or no outer parentheses. Multi-factor chains auto-detect fine.
 - The aria-label is a **literal reading** of the source
