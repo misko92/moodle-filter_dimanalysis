@@ -30,6 +30,13 @@ GIVEN  x  ( NUM / DEN )  x  ( NUM / DEN )  …  [ = RESULT ]
   numerator starts with a number (`(P1 / P2) x (T2 / T1)` is left alone).
 - **Power on a factor**: `(100 cm / 1 m)^3` renders in brackets with the
   exponent outside; it cancels `m^3` / `m3` and its cm³ cancels `cm^3`.
+- **Unit dots**: a `·` / `⋅` / `∙` with a unit letter on both sides and no
+  spaces (`J·s`, `L·atm`, `g·°C`) is part of the unit, never a separator.
+- **The given starts with a number**, and no term may contain `=` or open a
+  slot with a bracket, so constants lists `(h = 6.626 × 10^-34 J·s, c = …)`,
+  formulas `P2 = P1 × V1 / V2` and gas-law substitutions
+  `(0.08206 L·atm/(mol·K) × 300. K)` stay text. A `= result` also ends at
+  a sentence or clause break (`= −11.3 kJ. A common slip…` stops at `kJ`).
 - **Every factor needs a unit** on at least one side, so plain arithmetic
   such as `100% x (1.3 × 10^-3 / 0.100)` or `0.80 M x (1/2)^3` stays text.
 - **Result** after `=` is optional and never participates in cancellation.

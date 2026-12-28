@@ -365,4 +365,59 @@ final class parser_test extends \advanced_testcase {
         $this->assertSame([], parser::find_all('Check: (0.014 / 0.50) × 100% = 2.8%, which is less than 5%'));
         $this->assertSame([], parser::find_all('0.080 M/s × (2/4) = 0.040 M/s consumed.'));
     }
+
+    public function test_middle_dot_inside_a_unit_is_not_a_separator(): void {
+        // Constants given in brackets are not a chain.
+        $this->assertSame([], parser::find_all(
+            'What is the energy of one photon of 500. nm light? (h = 6.626 × 10^−34 J·s, c = 3.00 × 10^8 m/s)'
+        ));
+        $this->assertSame([], parser::find_all(
+            'Find it. (h = 6.626 × 10^−34 J·s, c = 3.00 × 10^8 m/s, NA = 6.022 × 10^23 mol^−1)'
+        ));
+        $this->assertSame([], parser::find_all(
+            "Here h is Planck's constant, h = 6.626 × 10^−34 J·s. A packet of light (a photon) has energy."
+        ));
+
+        // A dotted unit stays one unit, and still cancels.
+        $tree = parser::parse('2.0 L·atm × (101.3 J / 1 L·atm) = 203 J');
+        $this->assertSame(['value' => '2.0', 'unit' => 'L·atm', 'label' => '', 'cancel' => true], $tree['given']);
+        $this->assertTrue($tree['factors'][0]['den']['cancel']);
+        $this->assertCount(1, $tree['factors']);
+        // A spaced dot is still a separator.
+        $this->assertCount(2, parser::parse('5 L · (1 mol / 22.4 L) · (46 g / 1 mol)')['factors']);
+    }
+
+    public function test_formula_with_subscripted_symbols_is_not_a_chain(): void {
+        $this->assertSame([], parser::find_all('Boyle: (P1V1 = P2V2, so P2 = P1 × V1 / V2)'));
+        $this->assertNull(parser::parse('P1 × V1 / V2'));
+    }
+
+    public function test_result_stops_at_a_sentence_break(): void {
+        $text = 'q = 0.277 mol × (−40.7 kJ/mol) = −11.3 kJ. A common slip here is to use +40.7 kJ/mol and call it heat absorbed.';
+        $matches = parser::find_all($text);
+
+        $this->assertSame(['0.277 mol × (−40.7 kJ/mol) = −11.3 kJ'], $this->hits($text));
+        $this->assertSame(['value' => '−11.3', 'unit' => 'kJ', 'label' => '', 'cancel' => false], $matches[0]['tree']['result']);
+        // A point before a lower-case word, "500. nm", is not a sentence break.
+        $nm = '5.00 × 10^−7 m × (10^9 nm / 1 m) = 500. nm';
+        $this->assertSame([$nm], $this->hits($nm));
+        $this->assertSame(['2 mol × (18 g / 1 mol) = 36 g'], $this->hits('So 2 mol × (18 g / 1 mol) = 36 g, which is right.'));
+    }
+
+    public function test_word_factors_after_a_percentage_still_render(): void {
+        // Rendered since v1.0; kept on purpose.
+        $this->assertSame(
+            ['100% × (actual yield / theoretical yield)'],
+            $this->hits('% = 100% × (actual yield / theoretical yield)')
+        );
+    }
+
+    public function test_gas_law_substitution_is_not_a_chain(): void {
+        $this->assertSame([], parser::find_all(
+            'Substitute: n = (2.00 atm × 5.00 L) / (0.08206 L·atm/(mol·K) × 300. K) = 10.0 / 24.6 = 0.406 mol.'
+        ));
+        $this->assertSame([], parser::find_all(
+            'n = PV / RT = (1.00 atm × 11.2 L) / (0.08206 L·atm/(mol·K) × 273 K) = 0.500 mol.'
+        ));
+    }
 }

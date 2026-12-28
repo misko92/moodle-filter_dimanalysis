@@ -179,7 +179,9 @@ class renderer {
     private static function aria_label(string $source): string {
         $s = preg_replace('/\s*\/\s*/u', ' over ', $source);
         $s = preg_replace('/\s*=\s*/u', ' equals ', $s);
-        $s = preg_replace('/(?:(?<=[\s)])[xX](?=[\s(])|\s*(?:×|\*|·|⋅|∙)\s*)/u', ' times ', $s);
+        // A middle dot inside a unit ("J·s") is read as written, not "times".
+        $dot = '(?<![A-Za-zµ°])(?:·|⋅|∙)|(?:·|⋅|∙)(?![A-Za-zµ°])';
+        $s = preg_replace('/(?:(?<=[\s)])[xX](?=[\s(])|\s*(?:×|\*|' . $dot . ')\s*)/u', ' times ', $s);
         $s = preg_replace('/\(([^()]*)\)(?=\s*\^)/u', "\x01\$1\x02", $s);
         $s = str_replace(['(', ')', "\x01", "\x02"], ['', '', '(', ')'], $s);
         return trim(preg_replace('/\s+/u', ' ', $s));
