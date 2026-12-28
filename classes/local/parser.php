@@ -69,7 +69,15 @@ class parser {
      * such as "(OH)2" or "(SO4)3" (capital letter first, no spaces, no
      * slash - so a conversion factor can never match it).
      */
-    private const BARE = '(?:' . self::SCI_TIMES . '|' . self::NOT_BARE . '|X(?=[a-z])|\((?:[A-Z][a-z]?\d*)+\)\d*)';
+    private const BARE = '(?:' . self::SCI_TIMES . '|' . self::UNIT_DOT . '|' . self::NOT_BARE
+        . '|X(?=[a-z])|\((?:[A-Z][a-z]?\d*)+\)\d*)';
+
+    /**
+     * @var string A middle dot inside a unit, "J·s", "L·atm", "g·°C": a
+     * unit letter right before and after it, no spaces. It is part of the
+     * unit, never a separator between terms.
+     */
+    private const UNIT_DOT = '(?<=[A-Za-zµ°])(?:·|⋅|∙)(?=[A-Za-zµ°])';
 
     /**
      * @var string The "× 10^" joiner of a scientific-notation number such as
@@ -223,6 +231,14 @@ class parser {
             if ($item['type'] === 'invalid') {
                 return null;
             }
+            // An "=" inside a term means a formula or prose, "(h = 6.626 ...)",
+            // and a slot opening with a bracket, "L·atm/(mol·K)", is a gas-law
+            // formula, not a quantity.
+            foreach (['str', 'num', 'den'] as $key) {
+                if (isset($item[$key]) && (strpos($item[$key], '=') !== false || str_starts_with($item[$key], '('))) {
+                    return null;
+                }
+            }
             if ($item['type'] === 'bare') {
                 if ($given !== null) {
                     return null;
@@ -254,7 +270,9 @@ class parser {
             $givenden = $first['den'];
             $givenpower = $first['power'];
         }
-        if ($given === null || !$factors) {
+        // The given starts with a number: "P1 × V1 / V2" is a formula, and
+        // a symbol with a digit (P1, V2) is not a quantity.
+        if ($given === null || $given['value'] === '' || !$factors) {
             return null;
         }
 
@@ -370,8 +388,8 @@ class parser {
             if (preg_match('/^(\S+)\s+(.*)$/su', $rest, $rm)) {
                 $unit = $rm[1];
                 $label = trim($rm[2]);
-            } else if (strpos($rest, '/') !== false) {
-                // A compound unit such as "m/s" or "g/mol" stays whole.
+            } else if (strpos($rest, '/') !== false || preg_match('/' . self::UNIT_DOT . '/u', $rest)) {
+                // A compound unit such as "m/s", "g/mol" or "L·atm" stays whole.
                 $unit = $rest;
             } else if (($split = self::split_known_unit($rest)) !== null) {
                 [$unit, $label] = $split;
@@ -642,10 +660,27 @@ class parser {
         ) {
             $len = 1;
         }
-        if ($len > 0 && self::is_sci_times($s, $i, $len)) {
+        if ($len > 0 && (self::is_sci_times($s, $i, $len) || self::is_unit_dot($s, $i, $len))) {
             return 0;
         }
         return $len;
+    }
+
+    /**
+     * Whether the separator of byte length $len at $i is a middle dot
+     * inside a unit, "J·s": a unit letter straight before and after it.
+     *
+     * @param string $s
+     * @param int $i
+     * @param int $len
+     * @return bool
+     */
+    private static function is_unit_dot(string $s, int $i, int $len): bool {
+        if (!in_array(substr($s, $i, $len), ['·', '⋅', '∙'], true)) {
+            return false;
+        }
+        return preg_match('/[A-Za-zµ°]$/u', substr($s, 0, $i))
+            && preg_match('/^[A-Za-zµ°]/u', substr($s, $i + $len));
     }
 
     /**
@@ -756,9 +791,13 @@ class parser {
             // so prose after it ("g/mL. A common slip") is never taken in.
             $end += strlen($m[1]) + strlen($m[2]);
         } else if (preg_match('/^(\s*=\s*)([+\-−]?\d(?:' . self::SCI_TIMES . '|' . self::NOT_BARE . ')*)/u', $tail, $m)) {
-            // Sentence punctuation after a word stays outside: "0.500 mol."
-            // ends at "mol" (but "= 500." keeps its significant point).
-            $run = rtrim(preg_replace('/(?<=[^\d\s])[.,;:]+$/u', '', rtrim($m[2])));
+            // The result ends at a sentence or clause break, so
+            // "= −11.3 kJ. A common slip ..." stops at "kJ" ("500. nm" is
+            // not a break: no capital follows). Sentence punctuation after a
+            // word stays outside: "0.500 mol." ends at "mol" (but "= 500."
+            // keeps its significant point).
+            $run = preg_split('/\.(?=\s+[A-Z])|[;!?]|,(?=\s)/u', $m[2], 2)[0];
+            $run = rtrim(preg_replace('/(?<=[^\d\s])[.,;:]+$/u', '', rtrim($run)));
             $end += strlen($m[1]) + strlen($run);
         }
         return [$start, $end];
