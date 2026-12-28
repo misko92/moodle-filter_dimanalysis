@@ -195,4 +195,174 @@ final class parser_test extends \advanced_testcase {
         $this->assertSame('5', $matches[0]['tree']['given']['value']);
         $this->assertCount(2, $matches[0]['tree']['factors']);
     }
+
+    /**
+     * The literal source text of each expression find_all() picks out.
+     *
+     * @param string $text
+     * @return string[]
+     */
+    private function hits(string $text): array {
+        return array_map(
+            static fn($m) => substr($text, $m['offset'], $m['length']),
+            parser::find_all($text)
+        );
+    }
+
+    public function test_compound_unit_given_is_a_fraction_over_one(): void {
+        $text = 'The whole chain: 65 mi/h × (1.609 km / 1 mi) × (1000 m / 1 km) × (1 h / 3600 s) = 29.05 m/s';
+        $matches = parser::find_all($text);
+
+        $this->assertCount(1, $matches);
+        $this->assertSame(substr($text, strlen('The whole chain: ')), $this->hits($text)[0]);
+        $tree = $matches[0]['tree'];
+        $this->assertSame(['value' => '65', 'unit' => 'mi', 'label' => '', 'cancel' => true], $tree['given']);
+        $this->assertSame(['value' => '1', 'unit' => 'h', 'label' => '', 'cancel' => true], $tree['givenden']);
+        $this->assertCount(3, $tree['factors']);
+        // The h on top of the last factor cancels the given's denominator.
+        $this->assertTrue($tree['factors'][2]['num']['cancel']);
+        $this->assertFalse($tree['factors'][2]['den']['cancel']);
+        $this->assertSame('m/s', $tree['result']['unit']);
+        // The tree keeps the literal source for the aria-label.
+        $this->assertSame(substr($text, strlen('The whole chain: ')), $tree['source']);
+    }
+
+    public function test_compound_unit_given_per_mole(): void {
+        $text = '196.97 g/mol × (1 mol / 6.022E23 atoms) = 3.271E-22 g per atom';
+        $matches = parser::find_all($text);
+
+        $this->assertSame([$text], $this->hits($text));
+        $tree = $matches[0]['tree'];
+        $this->assertSame('g', $tree['given']['unit']);
+        $this->assertTrue($tree['givenden']['cancel']);
+        $this->assertTrue($tree['factors'][0]['num']['cancel']);
+        $this->assertSame(
+            ['value' => '3.271E-22', 'unit' => 'g', 'label' => 'per atom', 'cancel' => false],
+            $tree['result']
+        );
+    }
+
+    public function test_given_written_as_a_leading_fraction(): void {
+        $text = '(65 mi / 1 h) × (1.609 km / 1 mi) × (1000 m / 1 km) × (1 h / 3600 s) = 29.05 m/s';
+        $matches = parser::find_all($text);
+
+        $this->assertSame([$text], $this->hits($text));
+        $tree = $matches[0]['tree'];
+        $this->assertSame('65', $tree['given']['value']);
+        $this->assertSame(['value' => '1', 'unit' => 'h', 'label' => '', 'cancel' => true], $tree['givenden']);
+        $this->assertCount(3, $tree['factors']);
+    }
+
+    public function test_prose_ratios_are_not_chains(): void {
+        // Formula prose: no number leads the first ratio, and the "1" of
+        // "V1" is not a given quantity.
+        $this->assertSame([], parser::find_all('V2 = V1 × (P1 / P2) × (T2 / T1)'));
+        $this->assertSame([], parser::find_all('(P1 / P2) × (T2 / T1)'));
+        $this->assertNull(parser::parse('(P1 / P2) × (T2 / T1)'));
+    }
+
+    public function test_slash_word_in_running_prose_is_not_swallowed(): void {
+        $text = 'The density is 0.788 g/mL. A common slip is 5 L × (1 mol / 22.4 L) here.';
+        $this->assertSame(['5 L × (1 mol / 22.4 L)'], $this->hits($text));
+
+        $text = 'So 2.00 mol × (46.07 g / 1 mol) = 92.1 g/mol. A common slip is to stop.';
+        $this->assertSame(['2.00 mol × (46.07 g / 1 mol) = 92.1 g/mol'], $this->hits($text));
+
+        $this->assertSame([], parser::find_all('The density is 0.788 g/mL. A common slip × (1 mol / 2 g)'));
+    }
+
+    public function test_times_ten_to_the_n_is_one_number(): void {
+        $text = '1.20 × 10^24 atoms × (1 mol / 6.022 × 10^23 atoms) = 1.99 mol He';
+        $matches = parser::find_all($text);
+
+        $this->assertSame([$text], $this->hits($text));
+        $tree = $matches[0]['tree'];
+        $this->assertSame(
+            ['value' => '1.20 × 10^24', 'unit' => 'atoms', 'label' => '', 'cancel' => true],
+            $tree['given']
+        );
+        $this->assertSame(
+            ['value' => '6.022 × 10^23', 'unit' => 'atoms', 'label' => '', 'cancel' => true],
+            $tree['factors'][0]['den']
+        );
+        $this->assertSame('He', $tree['result']['label']);
+
+        $text = 'Moles to molecules: 0.313 mol H2O × (6.022 × 10^23 molecules / 1 mol) = 1.88 × 10^23 molecules H2O';
+        $this->assertSame([substr($text, strlen('Moles to molecules: '))], $this->hits($text));
+        $tree = parser::find_all($text)[0]['tree'];
+        $this->assertSame('1.88 × 10^23', $tree['result']['value']);
+    }
+
+    public function test_unicode_minus_and_bare_power_of_ten(): void {
+        $text = 'The question asks for nanometers, so convert: 5.00 × 10^−7 m × (10^9 nm / 1 m) = 500. nm.';
+        $matches = parser::find_all($text);
+
+        // The full stop after "nm" ends the sentence and stays outside.
+        $this->assertSame(['5.00 × 10^−7 m × (10^9 nm / 1 m) = 500. nm'], $this->hits($text));
+        $tree = $matches[0]['tree'];
+        $this->assertSame('5.00 × 10^−7', $tree['given']['value']);
+        $this->assertTrue($tree['given']['cancel']);
+        $this->assertSame(['value' => '10^9', 'unit' => 'nm', 'label' => '', 'cancel' => false], $tree['factors'][0]['num']);
+        $this->assertSame(['value' => '500.', 'unit' => 'nm', 'label' => '', 'cancel' => false], $tree['result']);
+
+        // An ASCII hyphen works the same way, and so does an "x" joiner.
+        $tree = parser::parse('5.00 x 10^-7 m x (10^9 nm / 1 m)');
+        $this->assertSame('5.00 x 10^-7', $tree['given']['value']);
+        $this->assertCount(1, $tree['factors']);
+    }
+
+    public function test_power_on_a_factor_cancels_powered_units(): void {
+        $text = 'The whole chain: 2.5 m^3 × (100 cm / 1 m)^3 × (1 mL / 1 cm^3) × (1 L / 1000 mL) = 2.5E3 L';
+        $matches = parser::find_all($text);
+
+        $this->assertSame([substr($text, strlen('The whole chain: '))], $this->hits($text));
+        $tree = $matches[0]['tree'];
+        $this->assertSame('m^3', $tree['given']['unit']);
+        $this->assertSame('3', $tree['factors'][0]['power']);
+        $this->assertSame('', $tree['factors'][1]['power']);
+        // Given m^3 against (1 m)^3, (100 cm)^3 against cm^3, mL against mL.
+        $this->assertTrue($tree['given']['cancel']);
+        $this->assertTrue($tree['factors'][0]['den']['cancel']);
+        $this->assertTrue($tree['factors'][0]['num']['cancel']);
+        $this->assertTrue($tree['factors'][1]['den']['cancel']);
+        $this->assertTrue($tree['factors'][1]['num']['cancel']);
+        $this->assertTrue($tree['factors'][2]['den']['cancel']);
+        $this->assertFalse($tree['factors'][2]['num']['cancel']);
+
+        // A power written without a caret, "m3", is the same unit.
+        $tree = parser::parse('2.5 m3 × (100 cm / 1 m)^3 × (1 mL / 1 cm3)');
+        $this->assertSame('m3', $tree['given']['unit']);
+        $this->assertTrue($tree['given']['cancel']);
+        $this->assertTrue($tree['factors'][1]['den']['cancel']);
+
+        // Without the power, m^3 does not cancel a plain m.
+        $tree = parser::parse('2.5 m^3 × (100 cm / 1 m)');
+        $this->assertFalse($tree['given']['cancel']);
+        $this->assertFalse($tree['factors'][0]['den']['cancel']);
+    }
+
+    public function test_arithmetic_and_formulas_are_not_chains(): void {
+        $this->assertSame([], parser::find_all('(a) The equation is doubled: 2 × (−890 kJ) = −1780 kJ.'));
+        $this->assertSame([], parser::find_all('PV = (m / M) × RT'));
+        $this->assertSame([], parser::find_all('E = (6.626 × 10^−34 J·s) × (3.00 × 108 m/s) / (5.00 × 10^−7 m)'));
+        $this->assertSame([], parser::find_all('Percent ionization = 100% × (1.3 × 10^−3 / 0.100) = 1.3%.'));
+        $this->assertSame([], parser::find_all('Check: (6.3 × 10^−4 / 0.20) × 100% = 0.32%'));
+    }
+
+    public function test_bracketed_compound_unit_stays_a_factor(): void {
+        $text = 'q = 0.500 mol × (−6.01 kJ/mol) = −3.01 kJ';
+        $matches = parser::find_all($text);
+
+        $this->assertSame(['0.500 mol × (−6.01 kJ/mol) = −3.01 kJ'], $this->hits($text));
+        $tree = $matches[0]['tree'];
+        $this->assertNull($tree['givenden']);
+        $this->assertSame(['value' => '−6.01', 'unit' => 'kJ', 'label' => '', 'cancel' => false], $tree['factors'][0]['num']);
+        $this->assertTrue($tree['factors'][0]['den']['cancel']);
+        $this->assertTrue($tree['given']['cancel']);
+    }
+
+    public function test_unitless_ratios_are_not_factors(): void {
+        $this->assertSame([], parser::find_all('Check: (0.014 / 0.50) × 100% = 2.8%, which is less than 5%'));
+        $this->assertSame([], parser::find_all('0.080 M/s × (2/4) = 0.040 M/s consumed.'));
+    }
 }

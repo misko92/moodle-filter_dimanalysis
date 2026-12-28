@@ -40,12 +40,15 @@ class renderer {
     public static function render(array $tree): string {
         $mult = '<span class="filter-dimanalysis-op">&#215;</span>';
 
-        $parts = ['<span class="filter-dimanalysis-given">' . self::quantity($tree['given']) . '</span>'];
+        if (!empty($tree['givenden'])) {
+            // A given with a compound unit ("65 mi/h") or written as a
+            // fraction is laid out as a fraction itself.
+            $parts = [self::fraction($tree['given'], $tree['givenden'], $tree['givenpower'] ?? '', true)];
+        } else {
+            $parts = ['<span class="filter-dimanalysis-given">' . self::quantity($tree['given']) . '</span>'];
+        }
         foreach ($tree['factors'] as $factor) {
-            $parts[] = '<span class="filter-dimanalysis-factor">'
-                . '<span class="filter-dimanalysis-num">' . self::quantity($factor['num']) . '</span>'
-                . '<span class="filter-dimanalysis-den">' . self::quantity($factor['den']) . '</span>'
-                . '</span>';
+            $parts[] = self::fraction($factor['num'], $factor['den'], $factor['power'] ?? '');
         }
         $track = implode($mult, $parts);
 
@@ -57,6 +60,30 @@ class renderer {
         return '<span class="filter-dimanalysis" role="img" aria-label="'
             . self::escape(self::aria_label($tree['source'])) . '">'
             . '<span class="filter-dimanalysis-track" aria-hidden="true">' . $track . '</span>'
+            . '</span>';
+    }
+
+    /**
+     * Render one stacked fraction. With a power the fraction is wrapped in
+     * tall brackets and the exponent sits outside them, "(a/b)³".
+     *
+     * @param array $num numerator quantity.
+     * @param array $den denominator quantity.
+     * @param string $power exponent on the whole fraction, '' for none.
+     * @param bool $given whether this fraction is the given quantity.
+     * @return string
+     */
+    private static function fraction(array $num, array $den, string $power, bool $given = false): string {
+        $html = '<span class="filter-dimanalysis-factor' . ($given ? ' filter-dimanalysis-given' : '') . '">'
+            . '<span class="filter-dimanalysis-num">' . self::quantity($num) . '</span>'
+            . '<span class="filter-dimanalysis-den">' . self::quantity($den) . '</span>'
+            . '</span>';
+        if ($power === '') {
+            return $html;
+        }
+        return '<span class="filter-dimanalysis-powered">'
+            . '<span class="filter-dimanalysis-paren">(</span>' . $html . '<span class="filter-dimanalysis-paren">)</span>'
+            . '<sup class="filter-dimanalysis-power">' . self::escape(str_replace('-', '−', $power)) . '</sup>'
             . '</span>';
     }
 
@@ -74,7 +101,7 @@ class renderer {
             $out .= self::value($q['value']);
         }
 
-        $unitlabel = self::escape($q['unit']);
+        $unitlabel = self::unit($q['unit']);
         if ($q['label'] !== '') {
             $unitlabel .= ($unitlabel !== '' ? ' ' : '') . self::label($q['label']);
         }
@@ -89,8 +116,9 @@ class renderer {
     }
 
     /**
-     * Render a numeric value, promoting "6.02E23" / "6.02x10^23" to
-     * "6.02 × 10^23" with a real superscript.
+     * Render a numeric value, promoting "6.02E23" / "6.02x10^23" /
+     * "6.02 × 10^23" to "6.02 × 10^23" with a real superscript, and a
+     * bare "10^9" to 10 with a superscript 9.
      *
      * @param string $value
      * @return string
@@ -98,12 +126,30 @@ class renderer {
     private static function value(string $value): string {
         $value = trim($value);
         if (
-            preg_match('/^([+-]?\d+(?:[.,]\d+)?)[eE]([+-]?\d+)$/', $value, $m)
-                || preg_match('/^([+-]?\d+(?:[.,]\d+)?)\s*[×xX*]\s*10\s*\^\s*([+-]?\d+)$/', $value, $m)
+            preg_match('/^([+\-−]?\d+(?:[.,]\d+)?\.?)[eE]([+\-−]?\d+)$/u', $value, $m)
+                || preg_match('/^([+\-−]?\d+(?:[.,]\d+)?\.?)\s*(?:×|·|[xX*])\s*10\s*\^\s*([+\-−]?\d+)$/u', $value, $m)
         ) {
             return self::escape($m[1]) . ' &#215; 10<sup>' . self::escape(ltrim($m[2], '+')) . '</sup>';
         }
+        if (preg_match('/^10\s*\^\s*([+\-−]?\d+)$/u', $value, $m)) {
+            return '10<sup>' . self::escape(ltrim($m[1], '+')) . '</sup>';
+        }
         return self::escape($value);
+    }
+
+    /**
+     * Render a unit, with a power ("cm^3", "cm3", "mol^-1") as a real
+     * superscript.
+     *
+     * @param string $unit
+     * @return string
+     */
+    private static function unit(string $unit): string {
+        [$base, $power] = parser::split_unit_power($unit);
+        if ($power === '') {
+            return self::escape($unit);
+        }
+        return self::escape($base) . '<sup>' . self::escape(ltrim($power, '+')) . '</sup>';
     }
 
     /**
@@ -124,7 +170,8 @@ class renderer {
     /**
      * Build the literal linear reading used as the aria-label: "/"
      * becomes "over", the separators become "times", "=" becomes
-     * "equals", parentheses are dropped.
+     * "equals", parentheses are dropped - except around a group raised to
+     * a power, "(100 cm over 1 m)^3", whose reading needs them.
      *
      * @param string $source the trimmed source string.
      * @return string
@@ -133,7 +180,8 @@ class renderer {
         $s = preg_replace('/\s*\/\s*/u', ' over ', $source);
         $s = preg_replace('/\s*=\s*/u', ' equals ', $s);
         $s = preg_replace('/(?:(?<=[\s)])[xX](?=[\s(])|\s*(?:×|\*|·|⋅|∙)\s*)/u', ' times ', $s);
-        $s = str_replace(['(', ')'], '', $s);
+        $s = preg_replace('/\(([^()]*)\)(?=\s*\^)/u', "\x01\$1\x02", $s);
+        $s = str_replace(['(', ')', "\x01", "\x02"], ['', '', '(', ')'], $s);
         return trim(preg_replace('/\s+/u', ' ', $s));
     }
 

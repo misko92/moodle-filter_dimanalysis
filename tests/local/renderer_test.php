@@ -83,4 +83,60 @@ final class renderer_test extends \advanced_testcase {
 
         $this->assertStringContainsString('H<sub>2</sub>', $html);
     }
+
+    public function test_compound_unit_given_renders_as_a_fraction(): void {
+        $source = '65 mi/h × (1.609 km / 1 mi) × (1 h / 3600 s) = 0.447 km/s';
+        $html = renderer::render(parser::parse($source));
+
+        $this->assertStringContainsString(
+            '<span class="filter-dimanalysis-factor filter-dimanalysis-given">'
+                . '<span class="filter-dimanalysis-num">65 <span class="filter-dimanalysis-cancel">mi</span></span>'
+                . '<span class="filter-dimanalysis-den">1 <span class="filter-dimanalysis-cancel">h</span></span></span>',
+            $html
+        );
+        // The aria-label stays a literal reading of the source.
+        $this->assertStringContainsString(
+            'aria-label="65 mi over h times 1.609 km over 1 mi times 1 h over 3600 s equals 0.447 km over s"',
+            $html
+        );
+        $this->assertStringContainsString('<span class="filter-dimanalysis-result">0.447 km/s</span>', $html);
+    }
+
+    public function test_times_ten_to_the_n_renders_like_e_notation(): void {
+        $sci = renderer::render(parser::parse('1.20 × 10^24 atoms × (1 mol / 6.022 × 10^23 atoms)'));
+        $enote = renderer::render(parser::parse('1.20E24 atoms × (1 mol / 6.022E23 atoms)'));
+
+        $this->assertStringContainsString('1.20 &#215; 10<sup>24</sup>', $sci);
+        $this->assertStringContainsString('6.022 &#215; 10<sup>23</sup>', $sci);
+        // Same track markup as the E-notation form; only the aria-label differs.
+        $strip = static fn($h) => preg_replace('/aria-label="[^"]*"/', '', $h);
+        $this->assertSame($strip($enote), $strip($sci));
+    }
+
+    public function test_bare_power_of_ten_and_unicode_minus(): void {
+        $html = renderer::render(parser::parse('5.00 × 10^−7 m × (10^9 nm / 1 m) = 500. nm'));
+
+        $this->assertStringContainsString('5.00 &#215; 10<sup>−7</sup>', $html);
+        $this->assertStringContainsString('<span class="filter-dimanalysis-num">10<sup>9</sup> nm</span>', $html);
+        $this->assertStringContainsString('<span class="filter-dimanalysis-result">500. nm</span>', $html);
+    }
+
+    public function test_power_sits_outside_the_fraction(): void {
+        $html = renderer::render(parser::parse('2.5 m^3 × (100 cm / 1 m)^3 × (1 mL / 1 cm^3)'));
+
+        $this->assertStringContainsString(
+            '<span class="filter-dimanalysis-powered"><span class="filter-dimanalysis-paren">(</span>'
+                . '<span class="filter-dimanalysis-factor">',
+            $html
+        );
+        $this->assertStringContainsString(
+            '<span class="filter-dimanalysis-paren">)</span><sup class="filter-dimanalysis-power">3</sup></span>',
+            $html
+        );
+        // Unit powers are real superscripts, struck through when they cancel.
+        $this->assertStringContainsString('2.5 <span class="filter-dimanalysis-cancel">m<sup>3</sup></span>', $html);
+        $this->assertStringContainsString('1 <span class="filter-dimanalysis-cancel">cm<sup>3</sup></span>', $html);
+        // The literal reading keeps the brackets the power applies to.
+        $this->assertStringContainsString('times (100 cm over 1 m)^3 times', $html);
+    }
 }
